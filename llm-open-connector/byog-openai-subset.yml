@@ -1,0 +1,475 @@
+# Subset of the OpenAI API that Tableau's BYOG (Bring your own Gateway) integration uses.
+# It describes what Tableau sends to a customer-hosted gateway and what it reads back.
+#
+# Schema and field names follow the public OpenAI spec (https://github.com/openai/openai-openapi,
+# spec version 2.3.0, MIT), but this file is a hand-trimmed description, not a verbatim excerpt.
+# It is written as OpenAPI 3.0.3 (the public spec is 3.1.0) so common docs and codegen tools
+# accept it. Where Tableau deviates from the full OpenAI contract, the description says so.
+
+openapi: 3.0.3
+info:
+  title: Tableau BYOG - OpenAI-compatible gateway contract (subset)
+  version: "1.0.0"
+  description: |
+    The subset of the OpenAI API that a customer-hosted LLM gateway must implement to work with
+    Tableau Agent through the Tableau LLM gateway.
+
+    This contract applies to on-premises Tableau Server deployments only. It does not apply to
+    Tableau Cloud.
+
+    **What differs from the full OpenAI API**
+
+    * Tableau calls `{hostURL}/chat/completions` and `{hostURL}/embeddings`. It does not call
+      `/models` today, so your gateway does not need to implement it. Future capabilities may
+      use `{hostURL}/models` if it is available, but it is not required. The configured host URL
+      is used exactly as entered, so include any version segment your gateway expects (for
+      example `https://llm-gateway.example.com/v1`).
+    * Tableau **never sends** `temperature`, `max_tokens`, or `max_completion_tokens`. Your
+      endpoint applies its own defaults.
+    * Extra caller parameters are sent **flattened as top-level fields** (for example `top_p`),
+      not nested in a `parameters` object. The reserved keys `model`, `messages`, `temperature`,
+      `n`, `max_completion_tokens` and `max_tokens` are dropped if a caller supplies them there.
+    * Requests are **not streamed** and do **not** use tools or function calling today. Future
+      capabilities will use streaming and tools.
+    * Message `content` is a plain string for text-only messages. It is an array of content
+      blocks only when files or images are attached.
+    * `usage` in responses is optional. Tableau reads it when present and leaves missing
+      counters null (it does not zero-fill them).
+  contact:
+    name: Tableau Agent
+  license:
+    name: MIT (schema shapes derived from github.com/openai/openai-openapi)
+    url: https://github.com/openai/openai-openapi/blob/main/LICENSE
+
+servers:
+  - url: "{hostURL}"
+    description: The host URL you configure in Tableau for your gateway.
+    variables:
+      hostURL:
+        default: https://llm-gateway.example.com/v1
+        description: |
+          Base URL under which `/chat/completions` and `/embeddings` are served, including any
+          version segment such as `/v1`. Tableau appends only the operation path.
+
+tags:
+  - name: Chat
+    description: Chat completions.
+  - name: Embeddings
+    description: Text embeddings.
+
+# One of these applies, depending on the authentication mode configured for the gateway in Tableau:
+#   API key -> Authorization: Bearer <api key>
+#   OAuth   -> Authorization: Bearer <OAuth access token>
+#   None    -> no Authorization header
+security:
+  - bearerAuth: []
+  - {}
+
+paths:
+  /chat/completions:
+    post:
+      operationId: createChatCompletion
+      tags: [Chat]
+      summary: Create a chat completion
+      description: |
+        Given a list of messages, return one or more model responses. Tableau sends `n` as
+        requested by the caller (default 1) and reads every returned choice.
+      parameters:
+        - $ref: "#/components/parameters/TableauSiteName"
+        - $ref: "#/components/parameters/TableauUser"
+        - $ref: "#/components/parameters/TableauUserEmail"
+        - $ref: "#/components/parameters/TableauLLMModel"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateChatCompletionRequest"
+            examples:
+              textOnly:
+                summary: Text-only conversation (string content)
+                value:
+                  model: my-model
+                  n: 1
+                  messages:
+                    - role: system
+                      content: You are a helpful assistant.
+                    - role: user
+                      content: Show me sales by region.
+              withExtraParameter:
+                summary: Caller parameter flattened to a top-level field
+                value:
+                  model: my-model
+                  n: 1
+                  top_p: 0.5
+                  messages:
+                    - role: user
+                      content: Summarize this.
+              withImage:
+                summary: Attached image (array content)
+                value:
+                  model: my-model
+                  n: 1
+                  messages:
+                    - role: user
+                      content:
+                        - type: text
+                          text: What does this chart show?
+                        - type: image_url
+                          image_url:
+                            url: "data:image/png;base64,iVBORw0KGgo..."
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateChatCompletionResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /embeddings:
+    post:
+      operationId: createEmbedding
+      tags: [Embeddings]
+      summary: Create embeddings
+      description: Returns one embedding vector per input string, in input order.
+      parameters:
+        - $ref: "#/components/parameters/TableauSiteName"
+        - $ref: "#/components/parameters/TableauUser"
+        - $ref: "#/components/parameters/TableauUserEmail"
+        - $ref: "#/components/parameters/TableauLLMModel"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEmbeddingRequest"
+            examples:
+              basic:
+                value:
+                  model: my-embedding-model
+                  input:
+                    - first text to embed
+                    - second text to embed
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateEmbeddingResponse"
+        default:
+          $ref: "#/components/responses/Error"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Sent as `Authorization: Bearer <value>`. The value is either the site's configured API
+        key or an OAuth access token, depending on the site's auth mode. Sites configured with
+        no authentication send no Authorization header.
+
+  parameters:
+    TableauSiteName:
+      name: Tableau-SiteName
+      in: header
+      required: false
+      description: Name of the Tableau site making the request. May be absent if the lookup fails.
+      schema:
+        type: string
+    TableauUser:
+      name: Tableau-User
+      in: header
+      required: false
+      description: Display name of the Tableau user. May be absent if the lookup fails.
+      schema:
+        type: string
+    TableauUserEmail:
+      name: Tableau-UserEmail
+      in: header
+      required: false
+      description: Email address of the Tableau user. May be absent if the lookup fails.
+      schema:
+        type: string
+    TableauLLMModel:
+      name: Tableau-LLMModel
+      in: header
+      required: false
+      description: The model Tableau resolved for this call. Matches `model` in the request body.
+      schema:
+        type: string
+
+  responses:
+    Error:
+      description: |
+        Any non-2xx response. Tableau does not parse the error body. The HTTP status code
+        determines how the request fails: under OAuth, a 401 prompts the user to re-authorize.
+        Returning the standard OpenAI error body (below) is recommended so that failures are
+        easy to diagnose.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    # ---------------------------------------------------------------- chat: request
+    CreateChatCompletionRequest:
+      type: object
+      description: |
+        Tableau sends only `model`, `messages` and `n`, plus any caller parameters flattened to
+        top-level fields. `temperature`, `max_tokens` and `max_completion_tokens` are never sent.
+        `tools`, `tool_choice`, `stream` and `stream_options` are not sent today.
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          description: ID of the model to use.
+          example: my-model
+        messages:
+          type: array
+          minItems: 1
+          description: The conversation so far.
+          items:
+            $ref: "#/components/schemas/ChatCompletionRequestMessage"
+        n:
+          type: integer
+          minimum: 1
+          default: 1
+          description: How many choices to generate.
+      additionalProperties: true
+      example:
+        model: my-model
+        n: 1
+        messages:
+          - role: user
+            content: Hello
+
+    ChatCompletionRequestMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant]
+        content:
+          description: |
+            A plain string for text-only messages. An array of content blocks when images or
+            files are attached.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                $ref: "#/components/schemas/ChatCompletionContentPart"
+
+    ChatCompletionContentPart:
+      oneOf:
+        - $ref: "#/components/schemas/ChatCompletionContentPartText"
+        - $ref: "#/components/schemas/ChatCompletionContentPartImage"
+        - $ref: "#/components/schemas/ChatCompletionContentPartFile"
+      discriminator:
+        propertyName: type
+        mapping:
+          text: "#/components/schemas/ChatCompletionContentPartText"
+          image_url: "#/components/schemas/ChatCompletionContentPartImage"
+          file: "#/components/schemas/ChatCompletionContentPartFile"
+
+    ChatCompletionContentPartText:
+      type: object
+      required: [type, text]
+      properties:
+        type:
+          type: string
+          enum: [text]
+        text:
+          type: string
+
+    ChatCompletionContentPartImage:
+      type: object
+      description: Sent for attachments whose MIME type starts with `image/`.
+      required: [type, image_url]
+      properties:
+        type:
+          type: string
+          enum: [image_url]
+        image_url:
+          type: object
+          required: [url]
+          properties:
+            url:
+              type: string
+              description: |
+                A data URI (`data:<mime>;base64,<data>`) or, for files supplied by URI, the URI itself.
+            detail:
+              type: string
+              description: Optional detail level hint.
+
+    ChatCompletionContentPartFile:
+      type: object
+      description: |
+        Sent for non-image attachments. Files are always sent inline as base64 data URIs;
+        passing a non-image file by URI is not supported.
+      required: [type, file]
+      properties:
+        type:
+          type: string
+          enum: [file]
+        file:
+          type: object
+          properties:
+            file_data:
+              type: string
+              description: A data URI (`data:<mime>;base64,<data>`).
+            filename:
+              type: string
+            file_id:
+              type: string
+              description: Not currently set by Tableau.
+
+    # ---------------------------------------------------------------- chat: response
+    CreateChatCompletionResponse:
+      type: object
+      description: |
+        Standard OpenAI chat completion. Tableau reads the fields below and ignores any others.
+      required: [id, choices]
+      properties:
+        id:
+          type: string
+          description: Unique identifier for the completion.
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+          format: int64
+          description: Unix timestamp (seconds).
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatCompletionChoice"
+        usage:
+          $ref: "#/components/schemas/CompletionUsage"
+
+    ChatCompletionChoice:
+      type: object
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: "#/components/schemas/ChatCompletionResponseMessage"
+        finish_reason:
+          type: string
+          description: |
+            For example `stop`, `length` or `content_filter`. Choices that arrive with a null
+            `message` (for example under `content_filter`) are skipped by Tableau.
+        logprobs:
+          nullable: true
+          description: Accepted and ignored.
+
+    ChatCompletionResponseMessage:
+      type: object
+      nullable: true
+      properties:
+        role:
+          type: string
+          example: assistant
+        content:
+          type: string
+          nullable: true
+        refusal:
+          nullable: true
+          description: Optional. Passed through to the caller on chat requests.
+
+    CompletionUsage:
+      type: object
+      description: |
+        Optional. Tableau reads these counters when present and surfaces them to callers.
+        Missing counters stay null rather than being treated as zero.
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    # ---------------------------------------------------------------- embeddings
+    CreateEmbeddingRequest:
+      type: object
+      required: [model, input]
+      properties:
+        model:
+          type: string
+          example: my-embedding-model
+        input:
+          type: array
+          minItems: 1
+          description: |
+            Texts to embed. Tableau always sends an array of strings. (The public OpenAI spec
+            also allows a single string and token arrays; Tableau does not send those.)
+          items:
+            type: string
+
+    CreateEmbeddingResponse:
+      type: object
+      required: [data]
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          description: One entry per input string. Tableau preserves `index` and reads `embedding`.
+          items:
+            $ref: "#/components/schemas/Embedding"
+        model:
+          type: string
+        usage:
+          type: object
+          description: Optional. Missing counters stay null.
+          properties:
+            prompt_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+
+    Embedding:
+      type: object
+      required: [index, embedding]
+      properties:
+        object:
+          type: string
+          example: embedding
+        index:
+          type: integer
+          description: Position of the corresponding input string.
+        embedding:
+          type: array
+          description: The embedding vector. Values are converted to double precision.
+          items:
+            type: number
+
+    # ---------------------------------------------------------------- errors
+    ErrorResponse:
+      type: object
+      description: |
+        Recommended error shape, matching the standard OpenAI error object. Tableau does not
+        parse it.
+      properties:
+        error:
+          type: object
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+            param:
+              type: string
+              nullable: true
+            code:
+              type: string
+              nullable: true
