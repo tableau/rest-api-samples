@@ -1,4 +1,4 @@
-# LLM Open Connector API
+# BYOG OpenAI API
 
 This OpenAPI spec is for your use when creating the integration between your LLM gateway and the Tableau Agent through the Tableau LLM gateway. 
 
